@@ -1,5 +1,9 @@
 from code_puppy.messaging import emit_warning
-from code_puppy.tools.agent_tools import register_invoke_agent, register_list_agents
+from code_puppy.tools.agent_tools import (
+    register_invoke_agent,
+    register_invoke_agents_parallel,
+    register_list_agents,
+)
 
 # Browser automation tools
 from code_puppy.tools.browser.browser_control import (
@@ -74,6 +78,7 @@ TOOL_REGISTRY = {
     # Agent Tools
     "list_agents": register_list_agents,
     "invoke_agent": register_invoke_agent,
+    "invoke_agents_parallel": register_invoke_agents_parallel,
     # File Operations
     "list_files": register_list_files,
     "read_file": register_read_file,
