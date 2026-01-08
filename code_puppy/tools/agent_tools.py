@@ -8,7 +8,7 @@ import re
 import traceback
 from datetime import datetime
 from pathlib import Path
-from typing import List, Set
+from typing import List, Set, Any
 
 from dbos import DBOS, SetWorkflowID
 from pydantic import BaseModel
@@ -228,6 +228,255 @@ class AgentInvokeOutput(BaseModel):
     error: str | None = None
 
 
+class ParallelInvocation(BaseModel):
+    """A single invocation request for parallel processing."""
+
+    agent_name: str
+    prompt: str
+    session_id: str | None = None
+
+
+class ParallelOutput(BaseModel):
+    """Output for the invoke_agents_parallel tool."""
+
+    results: List[AgentInvokeOutput]
+    error: str | None = None
+
+
+async def _execute_single_agent(
+    agent_name: str, prompt: str, session_id: str | None = None
+) -> AgentInvokeOutput:
+    """Internal function to execute a single agent invocation.
+
+    This contains the core logic extracted from invoke_agent to allow reuse
+    in parallel execution.
+    """
+    from code_puppy.agents.agent_manager import load_agent
+
+    # Validate user-provided session_id if given
+    if session_id is not None:
+        try:
+            _validate_session_id(session_id)
+        except ValueError as e:
+            # Return error immediately if session_id is invalid
+            group_id = generate_group_id("invoke_agent", agent_name)
+            emit_error(str(e), message_group=group_id)
+            return AgentInvokeOutput(response=None, agent_name=agent_name, error=str(e))
+
+    # Generate a group ID for this execution
+    group_id = generate_group_id("invoke_agent", agent_name)
+
+    # Check if this is an existing session or a new one
+    if session_id is not None:
+        message_history = _load_session_history(session_id)
+        is_new_session = len(message_history) == 0
+    else:
+        message_history = []
+        is_new_session = True
+
+    # Generate or finalize session_id
+    if session_id is None:
+        hash_suffix = _generate_session_hash_suffix()
+        session_id = f"{agent_name}-session-{hash_suffix}"
+    elif is_new_session:
+        hash_suffix = _generate_session_hash_suffix()
+        session_id = f"{session_id}-{hash_suffix}"
+
+    # Emit structured invocation message via MessageBus
+    bus = get_message_bus()
+    bus.emit(
+        SubAgentInvocationMessage(
+            agent_name=agent_name,
+            session_id=session_id,
+            prompt=prompt,
+            is_new_session=is_new_session,
+            message_count=len(message_history),
+        )
+    )
+
+    # Save current session context and set the new one for this sub-agent
+    previous_session_id = get_session_context()
+    set_session_context(session_id)
+
+    try:
+        # Load the specified agent config
+        agent_config = load_agent(agent_name)
+
+        # Get the current model
+        model_name = agent_config.get_model_name()
+        models_config = ModelFactory.load_config()
+
+        if model_name not in models_config:
+            raise ValueError(f"Model '{model_name}' not found in configuration")
+
+        model = ModelFactory.get_model(model_name, models_config)
+
+        # Create temporary agent instance
+        instructions = agent_config.get_system_prompt()
+
+        # Add AGENTS.md content to subagents
+        puppy_rules = agent_config.load_puppy_rules()
+        if puppy_rules:
+            instructions += f"\n\n{puppy_rules}"
+
+        # Apply prompt additions
+        from code_puppy import callbacks
+        from code_puppy.model_utils import prepare_prompt_for_model
+
+        prompt_additions = callbacks.on_load_prompt()
+        if len(prompt_additions):
+            instructions += "\n" + "\n".join(prompt_additions)
+
+        # Handle claude-code models
+        prepared = prepare_prompt_for_model(
+            model_name,
+            instructions,
+            prompt,
+            prepend_system_to_user=is_new_session,
+        )
+        instructions = prepared.instructions
+        prompt = prepared.user_prompt
+
+        subagent_name = f"temp-invoke-agent-{session_id}"
+        model_settings = make_model_settings(model_name)
+
+        # Get MCP servers
+        from code_puppy.mcp_ import get_mcp_manager
+
+        mcp_servers = []
+        mcp_disabled = get_value("disable_mcp_servers")
+        if not (
+            mcp_disabled and str(mcp_disabled).lower() in ("1", "true", "yes", "on")
+        ):
+            manager = get_mcp_manager()
+            mcp_servers = manager.get_servers_for_agent()
+
+        # Import display function
+        from code_puppy.tools.display import display_non_streamed_result
+
+        if get_use_dbos():
+            from pydantic_ai.durable_exec.dbos import DBOSAgent
+
+            temp_agent = Agent(
+                model=model,
+                instructions=instructions,
+                output_type=str,
+                retries=3,
+                toolsets=[],
+                history_processors=[agent_config.message_history_accumulator],
+                model_settings=model_settings,
+            )
+
+            from code_puppy.tools import register_tools_for_agent
+
+            agent_tools = agent_config.get_available_tools()
+            register_tools_for_agent(temp_agent, agent_tools)
+
+            dbos_agent = DBOSAgent(
+                temp_agent,
+                name=subagent_name,
+            )
+            temp_agent = dbos_agent
+            subagent_mcp_servers = mcp_servers
+        else:
+            temp_agent = Agent(
+                model=model,
+                instructions=instructions,
+                output_type=str,
+                retries=3,
+                toolsets=mcp_servers,
+                history_processors=[agent_config.message_history_accumulator],
+                model_settings=model_settings,
+            )
+
+            from code_puppy.tools import register_tools_for_agent
+
+            agent_tools = agent_config.get_available_tools()
+            register_tools_for_agent(temp_agent, agent_tools)
+            subagent_mcp_servers = None
+
+        # Run the agent task
+        workflow_id = None
+        if get_use_dbos():
+            workflow_id = _generate_dbos_workflow_id(group_id)
+            if subagent_mcp_servers:
+                temp_agent._toolsets = temp_agent._toolsets + subagent_mcp_servers
+
+            with SetWorkflowID(workflow_id):
+                task = asyncio.create_task(
+                    temp_agent.run(
+                        prompt,
+                        message_history=message_history,
+                        usage_limits=UsageLimits(request_limit=get_message_limit()),
+                    )
+                )
+                _active_subagent_tasks.add(task)
+        else:
+            task = asyncio.create_task(
+                temp_agent.run(
+                    prompt,
+                    message_history=message_history,
+                    usage_limits=UsageLimits(request_limit=get_message_limit()),
+                )
+            )
+            _active_subagent_tasks.add(task)
+
+        try:
+            result = await task
+        finally:
+            _active_subagent_tasks.discard(task)
+            if task.cancelled():
+                if get_use_dbos() and workflow_id:
+                    DBOS.cancel_workflow(workflow_id)
+
+        response = result.output
+
+        # Display result
+        from code_puppy.agents.event_stream_handler import get_streaming_console
+
+        display_non_streamed_result(
+            content=response,
+            console=get_streaming_console(),
+            banner_text=f"\u2713 {agent_name.upper()} RESPONSE",
+            banner_name="subagent_response",
+        )
+
+        updated_history = result.all_messages()
+
+        _save_session_history(
+            session_id=session_id,
+            message_history=updated_history,
+            agent_name=agent_name,
+            initial_prompt=prompt if is_new_session else None,
+        )
+
+        bus.emit(
+            SubAgentResponseMessage(
+                agent_name=agent_name,
+                session_id=session_id,
+                response=response,
+                message_count=len(updated_history),
+            )
+        )
+
+        return AgentInvokeOutput(
+            response=response, agent_name=agent_name, session_id=session_id
+        )
+
+    except Exception:
+        error_msg = f"Error invoking agent '{agent_name}': {traceback.format_exc()}"
+        emit_error(error_msg, message_group=group_id)
+        return AgentInvokeOutput(
+            response=None,
+            agent_name=agent_name,
+            session_id=session_id,
+            error=error_msg,
+        )
+
+    finally:
+        set_session_context(previous_session_id)
+
+
 def register_list_agents(agent):
     """Register the list_agents tool with the provided agent.
 
@@ -311,321 +560,79 @@ def register_invoke_agent(agent):
             agent_name: The name of the agent to invoke
             prompt: The prompt to send to the agent
             session_id: Optional session ID for maintaining conversation memory across invocations.
-
-                       **Session ID Format:**
-                       - Must be kebab-case (lowercase letters, numbers, hyphens only)
-                       - Should be human-readable: e.g., "implement-oauth", "review-auth"
-                       - For NEW sessions, a SHA1 hash suffix is automatically appended for uniqueness
-                       - To CONTINUE a session, use the full session_id (with hash) from the previous invocation
-                       - If None (default), auto-generates like "agent-name-session-1"
-
-                       **When to use session_id:**
-                       - **NEW SESSION**: Provide a base name like "review-auth" - we'll append a unique hash
-                       - **CONTINUE SESSION**: Use the full session_id from output (e.g., "review-auth-a3f2b1")
-                       - **ONE-OFF TASKS**: Leave as None (auto-generate)
-
-                       **Most common pattern:** Leave session_id as None (auto-generate) unless you
-                       specifically need conversational memory.
-
+        
         Returns:
-            AgentInvokeOutput: Contains:
-                - response (str | None): The agent's response to the prompt
-                - agent_name (str): Name of the invoked agent
-                - session_id (str | None): The full session ID (with hash suffix) - USE THIS to continue the conversation!
-                - error (str | None): Error message if invocation failed
-
-        Examples:
-            # COMMON CASE: One-off invocation, no memory needed (auto-generate session)
-            result = invoke_agent(
-                "qa-expert",
-                "Review this function: def add(a, b): return a + b"
-            )
-            # result.session_id will be something like "qa-expert-session-a3f2b1"
-
-            # MULTI-TURN: Start a NEW conversation with a base session ID
-            # A hash suffix is auto-appended: "review-add-function" -> "review-add-function-a3f2b1"
-            result1 = invoke_agent(
-                "qa-expert",
-                "Review this function: def add(a, b): return a + b",
-                session_id="review-add-function"
-            )
-            # result1.session_id contains the full ID like "review-add-function-a3f2b1"
-
-            # Continue the SAME conversation using session_id from the previous result
-            result2 = invoke_agent(
-                "qa-expert",
-                "Can you suggest edge cases for that function?",
-                session_id=result1.session_id  # Use the session_id from previous output!
-            )
-
-            # Multiple INDEPENDENT reviews (each gets unique hash suffix)
-            auth_review = invoke_agent(
-                "code-reviewer",
-                "Review my authentication code",
-                session_id="auth-review"  # -> "auth-review-<hash1>"
-            )
-            # auth_review.session_id contains the full ID to continue this review
-
-            payment_review = invoke_agent(
-                "code-reviewer",
-                "Review my payment processing code",
-                session_id="payment-review"  # -> "payment-review-<hash2>"
-            )
-            # payment_review.session_id contains a different full ID
+            AgentInvokeOutput containing response and session details.
         """
-        from code_puppy.agents.agent_manager import load_agent
-
-        # Validate user-provided session_id if given
-        if session_id is not None:
-            try:
-                _validate_session_id(session_id)
-            except ValueError as e:
-                # Return error immediately if session_id is invalid
-                group_id = generate_group_id("invoke_agent", agent_name)
-                emit_error(str(e), message_group=group_id)
-                return AgentInvokeOutput(
-                    response=None, agent_name=agent_name, error=str(e)
-                )
-
-        # Generate a group ID for this tool execution
-        group_id = generate_group_id("invoke_agent", agent_name)
-
-        # Check if this is an existing session or a new one
-        # For user-provided session_id, check if it exists
-        # For None, we'll generate a new one below
-        if session_id is not None:
-            message_history = _load_session_history(session_id)
-            is_new_session = len(message_history) == 0
-        else:
-            message_history = []
-            is_new_session = True
-
-        # Generate or finalize session_id
-        if session_id is None:
-            # Auto-generate a session ID with hash suffix for uniqueness
-            # Example: "qa-expert-session-a3f2b1"
-            hash_suffix = _generate_session_hash_suffix()
-            session_id = f"{agent_name}-session-{hash_suffix}"
-        elif is_new_session:
-            # User provided a base name for a NEW session - append hash suffix
-            # Example: "review-auth" -> "review-auth-a3f2b1"
-            hash_suffix = _generate_session_hash_suffix()
-            session_id = f"{session_id}-{hash_suffix}"
-        # else: continuing existing session, use session_id as-is
-
-        # Emit structured invocation message via MessageBus
-        bus = get_message_bus()
-        bus.emit(
-            SubAgentInvocationMessage(
-                agent_name=agent_name,
-                session_id=session_id,
-                prompt=prompt,
-                is_new_session=is_new_session,
-                message_count=len(message_history),
-            )
-        )
-
-        # Save current session context and set the new one for this sub-agent
-        previous_session_id = get_session_context()
-        set_session_context(session_id)
-
-        try:
-            # Load the specified agent config
-            agent_config = load_agent(agent_name)
-
-            # Get the current model for creating a temporary agent
-            model_name = agent_config.get_model_name()
-            models_config = ModelFactory.load_config()
-
-            # Only proceed if we have a valid model configuration
-            if model_name not in models_config:
-                raise ValueError(f"Model '{model_name}' not found in configuration")
-
-            model = ModelFactory.get_model(model_name, models_config)
-
-            # Create a temporary agent instance to avoid interfering with current agent state
-            instructions = agent_config.get_system_prompt()
-
-            # Add AGENTS.md content to subagents
-            puppy_rules = agent_config.load_puppy_rules()
-            if puppy_rules:
-                instructions += f"\n\n{puppy_rules}"
-
-            # Apply prompt additions (like file permission handling) to temporary agents
-            from code_puppy import callbacks
-            from code_puppy.model_utils import prepare_prompt_for_model
-
-            prompt_additions = callbacks.on_load_prompt()
-            if len(prompt_additions):
-                instructions += "\n" + "\n".join(prompt_additions)
-
-            # Handle claude-code models: swap instructions, and prepend system prompt only on first message
-            prepared = prepare_prompt_for_model(
-                model_name,
-                instructions,
-                prompt,
-                prepend_system_to_user=is_new_session,  # Only prepend on first message
-            )
-            instructions = prepared.instructions
-            prompt = prepared.user_prompt
-
-            subagent_name = f"temp-invoke-agent-{session_id}"
-            model_settings = make_model_settings(model_name)
-
-            # Get MCP servers for sub-agents (same as main agent)
-            from code_puppy.mcp_ import get_mcp_manager
-
-            mcp_servers = []
-            mcp_disabled = get_value("disable_mcp_servers")
-            if not (
-                mcp_disabled and str(mcp_disabled).lower() in ("1", "true", "yes", "on")
-            ):
-                manager = get_mcp_manager()
-                mcp_servers = manager.get_servers_for_agent()
-
-            # Import display function for non-streaming output
-            from code_puppy.tools.display import display_non_streamed_result
-
-            if get_use_dbos():
-                from pydantic_ai.durable_exec.dbos import DBOSAgent
-
-                # For DBOS, create agent without MCP servers (to avoid serialization issues)
-                # and add them at runtime
-                temp_agent = Agent(
-                    model=model,
-                    instructions=instructions,
-                    output_type=str,
-                    retries=3,
-                    toolsets=[],  # MCP servers added separately for DBOS
-                    history_processors=[agent_config.message_history_accumulator],
-                    model_settings=model_settings,
-                )
-
-                # Register the tools that the agent needs
-                from code_puppy.tools import register_tools_for_agent
-
-                agent_tools = agent_config.get_available_tools()
-                register_tools_for_agent(temp_agent, agent_tools)
-
-                # Wrap with DBOS - no streaming for sub-agents
-                dbos_agent = DBOSAgent(
-                    temp_agent,
-                    name=subagent_name,
-                )
-                temp_agent = dbos_agent
-
-                # Store MCP servers to add at runtime
-                subagent_mcp_servers = mcp_servers
-            else:
-                # Non-DBOS path - include MCP servers directly in the agent
-                temp_agent = Agent(
-                    model=model,
-                    instructions=instructions,
-                    output_type=str,
-                    retries=3,
-                    toolsets=mcp_servers,
-                    history_processors=[agent_config.message_history_accumulator],
-                    model_settings=model_settings,
-                )
-
-                # Register the tools that the agent needs
-                from code_puppy.tools import register_tools_for_agent
-
-                agent_tools = agent_config.get_available_tools()
-                register_tools_for_agent(temp_agent, agent_tools)
-
-                subagent_mcp_servers = None
-
-            # Run the temporary agent with the provided prompt as an asyncio task
-            # Pass the message_history from the session to continue the conversation
-            workflow_id = None  # Track for potential cancellation
-            if get_use_dbos():
-                # Generate a unique workflow ID for DBOS - ensures no collisions in back-to-back calls
-                workflow_id = _generate_dbos_workflow_id(group_id)
-
-                # Add MCP servers to the DBOS agent's toolsets
-                # (temp_agent is discarded after this invocation, so no need to restore)
-                if subagent_mcp_servers:
-                    temp_agent._toolsets = temp_agent._toolsets + subagent_mcp_servers
-
-                with SetWorkflowID(workflow_id):
-                    task = asyncio.create_task(
-                        temp_agent.run(
-                            prompt,
-                            message_history=message_history,
-                            usage_limits=UsageLimits(request_limit=get_message_limit()),
-                        )
-                    )
-                    _active_subagent_tasks.add(task)
-            else:
-                task = asyncio.create_task(
-                    temp_agent.run(
-                        prompt,
-                        message_history=message_history,
-                        usage_limits=UsageLimits(request_limit=get_message_limit()),
-                    )
-                )
-                _active_subagent_tasks.add(task)
-
-            try:
-                result = await task
-            finally:
-                _active_subagent_tasks.discard(task)
-                if task.cancelled():
-                    if get_use_dbos() and workflow_id:
-                        DBOS.cancel_workflow(workflow_id)
-
-            # Extract the response from the result
-            response = result.output
-
-            # Display the response using non-streaming output
-            from code_puppy.agents.event_stream_handler import get_streaming_console
-
-            display_non_streamed_result(
-                content=response,
-                console=get_streaming_console(),
-                banner_text=f"\u2713 {agent_name.upper()} RESPONSE",
-                banner_name="subagent_response",
-            )
-
-            # Update the session history with the new messages from this interaction
-            # The result contains all_messages which includes the full conversation
-            updated_history = result.all_messages()
-
-            # Save to filesystem (include initial prompt only for new sessions)
-            _save_session_history(
-                session_id=session_id,
-                message_history=updated_history,
-                agent_name=agent_name,
-                initial_prompt=prompt if is_new_session else None,
-            )
-
-            # Emit structured response message via MessageBus
-            bus.emit(
-                SubAgentResponseMessage(
-                    agent_name=agent_name,
-                    session_id=session_id,
-                    response=response,
-                    message_count=len(updated_history),
-                )
-            )
-
-            return AgentInvokeOutput(
-                response=response, agent_name=agent_name, session_id=session_id
-            )
-
-        except Exception:
-            error_msg = f"Error invoking agent '{agent_name}': {traceback.format_exc()}"
-            emit_error(error_msg, message_group=group_id)
-            return AgentInvokeOutput(
-                response=None,
-                agent_name=agent_name,
-                session_id=session_id,
-                error=error_msg,
-            )
-
-        finally:
-            # Restore the previous session context
-            set_session_context(previous_session_id)
+        return await _execute_single_agent(agent_name, prompt, session_id)
 
     return invoke_agent
+
+
+def register_invoke_agents_parallel(agent):
+    """Register the invoke_agents_parallel tool with the provided agent.
+
+    Args:
+        agent: The agent to register the tool with
+    """
+
+    @agent.tool
+    async def invoke_agents_parallel(
+        context: RunContext, invocations: List[ParallelInvocation]
+    ) -> ParallelOutput:
+        """Invoke multiple sub-agents in parallel.
+
+        This tool allows you to run multiple independent agent tasks at the same time.
+        Useful for decomposing a large problem into sub-problems that can be solved concurrently.
+
+        Args:
+            invocations: A list of invocation requests, where each request contains:
+                - agent_name: Name of the agent to invoke
+                - prompt: The task description/prompt
+                - session_id: Optional session ID (see invoke_agent documentation)
+
+        Returns:
+            ParallelOutput: Contains a list of results in the same order as the input invocations.
+        """
+        group_id = generate_group_id("invoke_agents_parallel")
+        emit_info(
+            f"Starting parallel execution of {len(invocations)} agents...",
+            message_group=group_id,
+        )
+
+        try:
+            # Create a list of awaitable tasks
+            tasks = []
+            for invoke in invocations:
+                tasks.append(
+                    _execute_single_agent(
+                        invoke.agent_name, invoke.prompt, invoke.session_id
+                    )
+                )
+
+            # Execute all tasks concurrently
+            # return_exceptions=True ensures one failure doesn't crash the whole batch
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+
+            processed_results = []
+            for i, result in enumerate(results):
+                if isinstance(result, Exception):
+                    # Handle exceptions that might have escaped _execute_single_agent
+                    error_msg = f"Parallel execution failed: {str(result)}"
+                    agent_name = invocations[i].agent_name
+                    processed_results.append(
+                        AgentInvokeOutput(
+                            response=None, agent_name=agent_name, error=error_msg
+                        )
+                    )
+                else:
+                    processed_results.append(result)
+
+            return ParallelOutput(results=processed_results)
+
+        except Exception as e:
+            error_msg = f"Error in parallel execution: {str(e)}"
+            emit_error(error_msg, message_group=group_id)
+            return ParallelOutput(results=[], error=error_msg)
+
+    return invoke_agents_parallel
